@@ -41,6 +41,9 @@ import { KoboSyncHistoryService } from './services/kobo-sync-history.service';
 import { decodeSyncToken, isUsableKoboSyncToken, withKoboSyncToken } from './services/kobo-sync-token';
 
 const STORE_SYNC_TIMEOUT_MS = 8_000;
+// The device waits on initialization before it syncs anything, so Kobo gets less time here than
+// the store sync does; the fixed resource list stands in when it is slow.
+const INITIALIZATION_TIMEOUT_MS = 5_000;
 // A request that reached the API through the Vite dev proxy names the client's port, not the API's.
 const DEV_CLIENT_PORT = new URL(DEV_CLIENT_ORIGIN).port;
 const KOBO_SYNC_TOKEN_HEADER = 'x-kobo-synctoken';
@@ -151,13 +154,17 @@ export class KoboSyncController {
 
   @Get('v1/initialization')
   @Header('x-kobo-apitoken', 'e30=')
-  initialization(@KoboDevice() device: KoboDeviceContext, @Req() req: FastifyRequest) {
+  async initialization(@KoboDevice() device: KoboDeviceContext, @Req() req: FastifyRequest) {
     const baseUrl = buildBaseUrl(req, this.app.appUrl);
     const readingServicesBaseUrl = buildReadingServicesBaseUrl(req, baseUrl);
     const t = device.deviceToken;
+    // Kobo's live list carries the keys each firmware expects (library_cards_limit for Libby's
+    // multiple cards, linked accounts, feature switches), so it is preferred over the fixed list,
+    // which only stands in when Kobo can't be reached. BookOrbit's own entries win either way.
+    const storeResources = (await this.fetchStoreResources(req, device)) ?? KOBO_STORE_RESOURCES;
     return {
       Resources: {
-        ...KOBO_STORE_RESOURCES,
+        ...storeResources,
         image_host: baseUrl,
         image_url_template: `${baseUrl}/api/v1/kobo/${t}/v1/books/{ImageId}/thumbnail/{Width}/{Height}/false/image.jpg`,
         image_url_quality_template: `${baseUrl}/api/v1/kobo/${t}/v1/books/{ImageId}/thumbnail/{Width}/{Height}/{Quality}/{IsGreyscale}/image.jpg`,
@@ -168,6 +175,46 @@ export class KoboSyncController {
         reading_services_host: readingServicesBaseUrl,
       },
     };
+  }
+
+  /**
+   * Asks Kobo for the device's initialization resources with the device's own credentials.
+   * Returns null when Kobo is slow, down, refuses the device or answers with something other than
+   * a Resources object, so initialization never fails because of the store.
+   */
+  private async fetchStoreResources(req: FastifyRequest, device: KoboDeviceContext): Promise<Record<string, unknown> | null> {
+    const startedAt = Date.now();
+    try {
+      const response = await this.proxyService.request(req, device.deviceToken, {
+        omitHeaders: [KOBO_SYNC_TOKEN_HEADER],
+        timeoutMs: INITIALIZATION_TIMEOUT_MS,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        this.logger.warn(
+          `[kobo.initialization] [fail] deviceId=${device.deviceId} durationMs=${Date.now() - startedAt} status=${response.status} - upstream initialization returned an error status, using the built-in resources`,
+        );
+        return null;
+      }
+      const parsed: unknown = JSON.parse(response.body.toString('utf8'));
+      const resources = (parsed as { Resources?: unknown } | null)?.Resources;
+      if (typeof resources !== 'object' || resources === null || Array.isArray(resources)) {
+        this.logger.warn(
+          `[kobo.initialization] [fail] deviceId=${device.deviceId} durationMs=${Date.now() - startedAt} status=${response.status} - upstream initialization had no Resources object, using the built-in resources`,
+        );
+        return null;
+      }
+      this.logger.debug(
+        `[kobo.initialization] [end] deviceId=${device.deviceId} durationMs=${Date.now() - startedAt} resourceCount=${Object.keys(resources).length} - upstream initialization resources fetched`,
+      );
+      return resources as Record<string, unknown>;
+    } catch (error: unknown) {
+      const errorClass = error instanceof Error ? error.name : 'UnknownError';
+      const errorMessage = sanitizeLogValue(error instanceof Error ? error.message : 'unknown error');
+      this.logger.warn(
+        `[kobo.initialization] [fail] deviceId=${device.deviceId} durationMs=${Date.now() - startedAt} errorClass=${errorClass} error="${errorMessage}" - upstream initialization failed, using the built-in resources`,
+      );
+      return null;
+    }
   }
 
   @Get('v1/library/sync')

@@ -74,7 +74,54 @@ describe('KoboSyncController', () => {
     }));
   });
 
-  it('initialization builds resource URLs from forwarded headers', () => {
+  describe('initialization resources from Kobo', () => {
+    const req = {
+      url: '/api/v1/kobo/tok/v1/initialization',
+      headers: { 'x-forwarded-host': 'reader.example.com', 'x-forwarded-proto': 'https' },
+      protocol: 'http',
+      hostname: 'localhost',
+      socket: { localPort: 3000 },
+    };
+    const live = (resources: unknown, status = 200) => ({ status, headers: {}, body: Buffer.from(JSON.stringify({ Resources: resources })) });
+
+    it('uses the live resources and keeps BookOrbit entries on top', async () => {
+      proxyService.request.mockResolvedValue(
+        live({
+          library_cards_limit: '6',
+          user_linked_accounts: 'https://storeapi.kobo.com/v1/user/linkedaccounts',
+          library_sync: 'https://storeapi.kobo.com/v1/library/sync',
+        }),
+      );
+
+      const payload = await controller.initialization({ deviceId: 1, deviceToken: 'tok' } as never, req as never);
+      const resources = payload.Resources as Record<string, unknown>;
+
+      expect(proxyService.request).toHaveBeenCalledWith(req, 'tok', expect.objectContaining({ omitHeaders: ['x-kobo-synctoken'] }));
+      expect(resources.library_cards_limit).toBe('6');
+      expect(resources.user_linked_accounts).toBe('https://storeapi.kobo.com/v1/user/linkedaccounts');
+      expect(resources.library_sync).toBe('https://reader.example.com/api/v1/kobo/tok/v1/library/sync');
+      // Keys only the built-in list has are not mixed into a live answer.
+      expect(resources).not.toHaveProperty('taste_profile');
+    });
+
+    it.each([
+      ['Kobo rejects the device', () => proxyService.request.mockResolvedValue(live({}, 401))],
+      ['Kobo times out', () => proxyService.request.mockRejectedValue(new Error('The operation was aborted due to timeout'))],
+      ['Kobo answers without Resources', () => proxyService.request.mockResolvedValue({ status: 200, headers: {}, body: Buffer.from('{}') })],
+      ['Kobo answers with HTML', () => proxyService.request.mockResolvedValue({ status: 200, headers: {}, body: Buffer.from('<html>') })],
+    ])('falls back to the built-in resources when %s', async (_label, arrange) => {
+      arrange();
+
+      const payload = await controller.initialization({ deviceId: 1, deviceToken: 'tok' } as never, req as never);
+      const resources = payload.Resources as Record<string, unknown>;
+
+      expect(resources.library_cards_limit).toBe('6');
+      expect(resources.book).toBe('https://storeapi.kobo.com/v1/products/books/{ProductId}');
+      expect(resources.library_sync).toBe('https://reader.example.com/api/v1/kobo/tok/v1/library/sync');
+    });
+  });
+
+  it('initialization builds resource URLs from forwarded headers', async () => {
     const req = {
       headers: {
         'x-forwarded-host': 'reader.example.com',
@@ -86,7 +133,7 @@ describe('KoboSyncController', () => {
       socket: { localPort: 3000 },
     };
 
-    const payload = controller.initialization({ deviceToken: 'device-token' } as never, req as never);
+    const payload = await controller.initialization({ deviceToken: 'device-token' } as never, req as never);
     const resources = payload.Resources as Record<string, string>;
 
     expect(resources.image_host).toBe('https://reader.example.com');
@@ -97,7 +144,7 @@ describe('KoboSyncController', () => {
     expect(resources.post_analytics_event).toBe('https://reader.example.com/api/v1/kobo/device-token/v1/analytics/event');
   });
 
-  it('initialization appends x-forwarded-port when host has no port (Vite dev proxy scenario)', () => {
+  it('initialization appends x-forwarded-port when host has no port (Vite dev proxy scenario)', async () => {
     const req = {
       headers: {
         'x-forwarded-host': '192.168.8.134',
@@ -110,7 +157,7 @@ describe('KoboSyncController', () => {
       socket: { localPort: 3000 },
     };
 
-    const payload = controller.initialization({ deviceToken: 'dev' } as never, req as never);
+    const payload = await controller.initialization({ deviceToken: 'dev' } as never, req as never);
     const resources = payload.Resources as Record<string, string>;
 
     expect(resources.image_host).toBe('http://192.168.8.134:6263');
@@ -118,7 +165,7 @@ describe('KoboSyncController', () => {
     expect(resources.reading_state).toBe('http://192.168.8.134:6263/api/v1/kobo/dev/v1/library/{Ids}/state');
   });
 
-  it('initialization does not append x-forwarded-port when it is the default for the scheme', () => {
+  it('initialization does not append x-forwarded-port when it is the default for the scheme', async () => {
     const httpDefault = {
       headers: { 'x-forwarded-host': 'example.com', 'x-forwarded-port': '80', 'x-forwarded-proto': 'http' },
       protocol: 'http',
@@ -132,14 +179,14 @@ describe('KoboSyncController', () => {
       socket: { localPort: 443 },
     };
 
-    const r1 = controller.initialization({ deviceToken: 'x' } as never, httpDefault as never);
-    const r2 = controller.initialization({ deviceToken: 'x' } as never, httpsDefault as never);
+    const r1 = await controller.initialization({ deviceToken: 'x' } as never, httpDefault as never);
+    const r2 = await controller.initialization({ deviceToken: 'x' } as never, httpsDefault as never);
 
     expect((r1.Resources as Record<string, string>).image_host).toBe('http://example.com');
     expect((r2.Resources as Record<string, string>).image_host).toBe('https://example.com');
   });
 
-  it('initialization uses custom x-forwarded-port for non-standard HTTPS', () => {
+  it('initialization uses custom x-forwarded-port for non-standard HTTPS', async () => {
     const req = {
       headers: { 'x-forwarded-host': 'myapp.com', 'x-forwarded-port': '8443', 'x-forwarded-proto': 'https' },
       protocol: 'https',
@@ -147,12 +194,12 @@ describe('KoboSyncController', () => {
       socket: { localPort: 3000 },
     };
 
-    const payload = controller.initialization({ deviceToken: 'x' } as never, req as never);
+    const payload = await controller.initialization({ deviceToken: 'x' } as never, req as never);
 
     expect((payload.Resources as Record<string, string>).image_host).toBe('https://myapp.com:8443');
   });
 
-  it('initialization ignores x-forwarded-port when host already contains a port', () => {
+  it('initialization ignores x-forwarded-port when host already contains a port', async () => {
     const req = {
       headers: { 'x-forwarded-host': 'myapp.com:8080', 'x-forwarded-port': '9090', 'x-forwarded-proto': 'https' },
       protocol: 'https',
@@ -160,12 +207,12 @@ describe('KoboSyncController', () => {
       socket: { localPort: 3000 },
     };
 
-    const payload = controller.initialization({ deviceToken: 'x' } as never, req as never);
+    const payload = await controller.initialization({ deviceToken: 'x' } as never, req as never);
 
     expect((payload.Resources as Record<string, string>).image_host).toBe('https://myapp.com:8080');
   });
 
-  it('initialization takes first value when x-forwarded-host is an array', () => {
+  it('initialization takes first value when x-forwarded-host is an array', async () => {
     const req = {
       headers: { 'x-forwarded-host': ['primary.example.com', 'fallback.example.com'], 'x-forwarded-proto': 'https' },
       protocol: 'http',
@@ -173,12 +220,12 @@ describe('KoboSyncController', () => {
       socket: { localPort: 3000 },
     };
 
-    const payload = controller.initialization({ deviceToken: 'x' } as never, req as never);
+    const payload = await controller.initialization({ deviceToken: 'x' } as never, req as never);
 
     expect((payload.Resources as Record<string, string>).image_host).toBe('https://primary.example.com');
   });
 
-  it('initialization appends local port when request host has no explicit port', () => {
+  it('initialization appends local port when request host has no explicit port', async () => {
     const req = {
       headers: { host: '127.0.0.1' },
       protocol: 'http',
@@ -186,12 +233,12 @@ describe('KoboSyncController', () => {
       socket: { localPort: 8080 },
     };
 
-    const payload = controller.initialization({ deviceToken: 'abc' } as never, req as never);
+    const payload = await controller.initialization({ deviceToken: 'abc' } as never, req as never);
 
     expect((payload.Resources as Record<string, string>).image_host).toBe('http://127.0.0.1:8080');
   });
 
-  it('initialization does not append local port when it is the HTTP default', () => {
+  it('initialization does not append local port when it is the HTTP default', async () => {
     const req = {
       headers: { host: 'example.com' },
       protocol: 'http',
@@ -199,7 +246,7 @@ describe('KoboSyncController', () => {
       socket: { localPort: 80 },
     };
 
-    const payload = controller.initialization({ deviceToken: 'abc' } as never, req as never);
+    const payload = await controller.initialization({ deviceToken: 'abc' } as never, req as never);
 
     expect((payload.Resources as Record<string, string>).image_host).toBe('http://example.com');
   });
@@ -222,45 +269,49 @@ describe('KoboSyncController', () => {
       return { headers: { host, ...extraHeaders }, protocol: 'http', hostname: host, socket: { localPort: 3000 } };
     }
 
-    function resources(controller: KoboSyncController, req: unknown) {
-      return controller.initialization({ deviceToken: 'abc' } as never, req as never).Resources as Record<string, string>;
+    async function resources(controller: KoboSyncController, req: unknown) {
+      return (await controller.initialization({ deviceToken: 'abc' } as never, req as never)).Resources as Record<string, string>;
     }
 
-    it('takes the port from APP_URL when it names the host the Kobo sent', () => {
-      const res = resources(controllerWithAppUrl('http://192.168.1.67:3010'), koboRequest('192.168.1.67'));
+    it('takes the port from APP_URL when it names the host the Kobo sent', async () => {
+      const res = await resources(controllerWithAppUrl('http://192.168.1.67:3010'), koboRequest('192.168.1.67'));
 
       expect(res.image_host).toBe('http://192.168.1.67:3010');
       expect(res.library_sync).toBe('http://192.168.1.67:3010/api/v1/kobo/abc/v1/library/sync');
       expect(res.reading_services_host).toBe('http://192.168.1.67:3010');
     });
 
-    it('takes the scheme too, so a default-port APP_URL drops the listening port', () => {
-      expect(resources(controllerWithAppUrl('https://books.example.com'), koboRequest('BOOKS.example.com')).image_host).toBe(
+    it('takes the scheme too, so a default-port APP_URL drops the listening port', async () => {
+      expect((await resources(controllerWithAppUrl('https://books.example.com'), koboRequest('BOOKS.example.com'))).image_host).toBe(
         'https://books.example.com',
       );
     });
 
-    it('keeps the listening port for a host APP_URL does not name, including the unset default', () => {
-      expect(resources(controllerWithAppUrl('http://192.168.1.67:3010'), koboRequest('namek.local')).image_host).toBe('http://namek.local:3000');
-      expect(resources(controllerWithAppUrl('http://localhost:6263'), koboRequest('192.168.1.67')).image_host).toBe('http://192.168.1.67:3000');
+    it('keeps the listening port for a host APP_URL does not name, including the unset default', async () => {
+      expect((await resources(controllerWithAppUrl('http://192.168.1.67:3010'), koboRequest('namek.local'))).image_host).toBe(
+        'http://namek.local:3000',
+      );
+      expect((await resources(controllerWithAppUrl('http://localhost:6263'), koboRequest('192.168.1.67'))).image_host).toBe(
+        'http://192.168.1.67:3000',
+      );
     });
 
-    it('lets an explicit port, a forwarded port, or a forwarded scheme APP_URL does not share win over APP_URL', () => {
+    it('lets an explicit port, a forwarded port, or a forwarded scheme APP_URL does not share win over APP_URL', async () => {
       const controller = controllerWithAppUrl('http://192.168.1.67:3010');
 
-      expect(resources(controller, koboRequest('192.168.1.67:3000')).image_host).toBe('http://192.168.1.67:3000');
-      expect(resources(controller, koboRequest('192.168.1.67', { 'x-forwarded-proto': 'https' })).image_host).toBe('https://192.168.1.67');
-      expect(resources(controller, koboRequest('192.168.1.67', { 'x-forwarded-host': '192.168.1.67', 'x-forwarded-port': '8080' })).image_host).toBe(
-        'http://192.168.1.67:8080',
-      );
+      expect((await resources(controller, koboRequest('192.168.1.67:3000'))).image_host).toBe('http://192.168.1.67:3000');
+      expect((await resources(controller, koboRequest('192.168.1.67', { 'x-forwarded-proto': 'https' }))).image_host).toBe('https://192.168.1.67');
+      expect(
+        (await resources(controller, koboRequest('192.168.1.67', { 'x-forwarded-host': '192.168.1.67', 'x-forwarded-port': '8080' }))).image_host,
+      ).toBe('http://192.168.1.67:8080');
     });
 
     describe("behind a forwarding proxy that repeats the Kobo's port-less Host (#2036)", () => {
       const funnel = { 'x-forwarded-host': 'reader.tail1234.ts.net', 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.9' };
       const appUrl = 'https://reader.tail1234.ts.net:8443';
 
-      it('takes the public port from APP_URL, as Tailscale Funnel on a non-standard port needs', () => {
-        const res = resources(controllerWithAppUrl(appUrl), koboRequest('reader.tail1234.ts.net', funnel));
+      it('takes the public port from APP_URL, as Tailscale Funnel on a non-standard port needs', async () => {
+        const res = await resources(controllerWithAppUrl(appUrl), koboRequest('reader.tail1234.ts.net', funnel));
 
         expect(res.image_host).toBe(appUrl);
         expect(res.image_url_template).toBe(`${appUrl}/api/v1/kobo/abc/v1/books/{ImageId}/thumbnail/{Width}/{Height}/false/image.jpg`);
@@ -269,32 +320,37 @@ describe('KoboSyncController', () => {
         expect(res.reading_services_host).toBe(appUrl);
       });
 
-      it('matches the host without regard to case', () => {
+      it('matches the host without regard to case', async () => {
         expect(
-          resources(controllerWithAppUrl(appUrl), koboRequest('READER.tail1234.ts.net', { ...funnel, 'x-forwarded-host': 'READER.tail1234.ts.net' }))
+          (
+            await resources(
+              controllerWithAppUrl(appUrl),
+              koboRequest('READER.tail1234.ts.net', { ...funnel, 'x-forwarded-host': 'READER.tail1234.ts.net' }),
+            )
+          ).image_host,
+        ).toBe(appUrl);
+      });
+
+      it('uses APP_URL when the proxy forwards only the host', async () => {
+        expect(
+          (await resources(controllerWithAppUrl(appUrl), koboRequest('reader.tail1234.ts.net', { 'x-forwarded-host': 'reader.tail1234.ts.net' })))
             .image_host,
         ).toBe(appUrl);
       });
 
-      it('uses APP_URL when the proxy forwards only the host', () => {
+      it('keeps the forwarded origin when APP_URL names another host or another scheme', async () => {
         expect(
-          resources(controllerWithAppUrl(appUrl), koboRequest('reader.tail1234.ts.net', { 'x-forwarded-host': 'reader.tail1234.ts.net' })).image_host,
-        ).toBe(appUrl);
+          (await resources(controllerWithAppUrl('https://other.example.com:8443'), koboRequest('reader.tail1234.ts.net', funnel))).image_host,
+        ).toBe('https://reader.tail1234.ts.net');
+        expect(
+          (await resources(controllerWithAppUrl('http://reader.tail1234.ts.net:8443'), koboRequest('reader.tail1234.ts.net', funnel))).image_host,
+        ).toBe('https://reader.tail1234.ts.net');
       });
 
-      it('keeps the forwarded origin when APP_URL names another host or another scheme', () => {
-        expect(resources(controllerWithAppUrl('https://other.example.com:8443'), koboRequest('reader.tail1234.ts.net', funnel)).image_host).toBe(
-          'https://reader.tail1234.ts.net',
-        );
-        expect(resources(controllerWithAppUrl('http://reader.tail1234.ts.net:8443'), koboRequest('reader.tail1234.ts.net', funnel)).image_host).toBe(
-          'https://reader.tail1234.ts.net',
-        );
-      });
-
-      it('leaves a client that sends the port itself alone', () => {
+      it('leaves a client that sends the port itself alone', async () => {
         const withPort = { ...funnel, 'x-forwarded-host': 'reader.tail1234.ts.net:9443' };
 
-        expect(resources(controllerWithAppUrl(appUrl), koboRequest('reader.tail1234.ts.net:9443', withPort)).image_host).toBe(
+        expect((await resources(controllerWithAppUrl(appUrl), koboRequest('reader.tail1234.ts.net:9443', withPort))).image_host).toBe(
           'https://reader.tail1234.ts.net:9443',
         );
       });
